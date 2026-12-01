@@ -16,6 +16,7 @@
 #include "Kernel/Media.hpp"
 #include "Kernel/Rng.hpp"
 #include "Kernel/Sampling.hpp"
+#include "Kernel/Spectrum.hpp"
 
 namespace rayt::kernel {
 
@@ -41,6 +42,8 @@ namespace rayt::kernel {
         kLog,                                      ///< klog(1 - u2) (a free-flight distance)
         kNoise,                                    ///< mediumDensity of a marble-like noise field at 0.4 (nx, ny, nz)
         kSubnormal,                                ///< (u1 + 0.5) 1e-20 1e-20: a subnormal float (normal in double)
+        kExpPositive,                              ///< kexp(3 u1)
+        kWaveLambda, kWavePdf,                     ///< sampleVisibleWavelength(u1) and its density (Kernel/Spectrum.hpp: atanh, cosh)
         kMathValueCount
     };
 
@@ -78,6 +81,9 @@ namespace rayt::kernel {
         noise.seed = 5;
         v[kNoise] = mediumDensity(noise, Vec3<T>(T(c.nx), T(c.ny), T(c.nz)) * T(0.4));
         v[kSubnormal] = (T(c.u1) + T(0.5)) * T(1e-20) * T(1e-20);
+        v[kExpPositive] = kexp(T(3) * T(c.u1));
+        v[kWaveLambda] = sampleVisibleWavelength(T(c.u1));
+        v[kWavePdf] = visibleWavelengthPdf(v[kWaveLambda]);
     }
 
     /// The random numbers and the values in float: what the CPU and the GPU both run.
@@ -115,14 +121,17 @@ namespace rayt::kernel {
         const Vec3<float> wo(c.wo.x, c.wo.y, c.wo.z), wi(c.wi.x, c.wi.y, c.wi.z), ns(c.ns.x, c.ns.y, c.ns.z), ng(c.ng.x, c.ng.y, c.ng.z);
         const bool front = c.front != 0;
         Pcg32 rng = Pcg32::forSample(0x1a7e5eedull, c.stream, 0);   // a layered material's walks
-        const Vec3<float> f = bsdfEval(m, materialAlbedo(m), front, wo, wi, ns, ng, rng);
-        out.f[0] = f.x; out.f[1] = f.y; out.f[2] = f.z;
-        out.pdf = bsdfPdf(m, front, wo, wi, ns, ng);
+        // the albedo as the channels' values (the RGB build's; the spectral build compares materials through its own checks)
+        Spec<float> albedo(0.0f);
+        for (int i = 0; i < 3; ++i) albedo[i] = m.albedo[i];
+        const Spec<float> f = bsdfEval(m, albedo, front, wo, wi, ns, ng, rng);
+        out.f[0] = f[0]; out.f[1] = f[1]; out.f[2] = f[2];
+        out.pdf = bsdfPdf(m, albedo, front, wo, wi, ns, ng);
         BsdfSample<float> s{};
-        out.sampled = bsdfSample(m, materialAlbedo(m), front, wo, ns, ng, c.u1, c.u2, c.u3, rng, s) ? 1u : 0u;
+        out.sampled = bsdfSample(m, albedo, front, wo, ns, ng, c.u1, c.u2, c.u3, rng, s) ? 1u : 0u;
         out.delta = s.delta ? 1u : 0u;
         out.wi[0] = s.wi.x; out.wi[1] = s.wi.y; out.wi[2] = s.wi.z;
-        out.sf[0] = s.f.x; out.sf[1] = s.f.y; out.sf[2] = s.f.z;
+        out.sf[0] = s.f[0]; out.sf[1] = s.f[1]; out.sf[2] = s.f[2];
         out.spdf = s.pdf;
     }
 

@@ -14,7 +14,12 @@
 #include "Kernel/KernelScene.hpp"
 #include "Kernel/SelfTest.hpp"
 
-#define RAYT_GPU_API_VERSION 13
+// The spectral build's module differs in its structs and its code (Core/RenderMode.hpp): its version is 1000 higher.
+#if defined(RAYT_SPECTRAL_MODE)
+#define RAYT_GPU_API_VERSION 1014
+#else
+#define RAYT_GPU_API_VERSION 14
+#endif
 #define RAYT_GPU_MODULE_NAME "GoLD_rayt_gpu.dll"
 
 extern "C" {

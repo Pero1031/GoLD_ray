@@ -46,6 +46,7 @@ struct KernelSceneHost {
     std::vector<kernel::KTexture> textures;
     std::vector<uint8_t> texels8;
     std::vector<float> texelsF, srgbLut;
+    std::vector<float> specBasis, specD65, specSensor, specLuts;   ///< the spectral build's tables (Kernel/Spectrum.hpp)
     kernel::KScene header{};   ///< the fields that are not pointers
 
     /// The scene with its pointers on these CPU arrays (valid while this object lives and is not changed).

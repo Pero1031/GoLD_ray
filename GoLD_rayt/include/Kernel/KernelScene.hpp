@@ -10,7 +10,7 @@
 
 #include <stdint.h>
 
-#include "Kernel/HostDevice.hpp"
+#include "Kernel/KernelMath.hpp"
 
 namespace rayt::kernel {
 
@@ -37,11 +37,11 @@ namespace rayt::kernel {
      * T = float in a scene; T = double where the checks compare the kernel's formulas with the engine's.
      */
     template <class T> struct ConductorParams {
-        T eta[3], k[3];
+        T eta[kChannels], k[kChannels];
         T alpha;
         uint32_t multipleScattering;   ///< 1: add the lobe f_ms = F_ms (1 - E(mu_o)) (1 - E(mu_i)) / (pi (1 - E_avg))
         T eAvg;                        ///< E_avg, the cosine-weighted mean of E
-        T fms[3];                      ///< F_ms per channel
+        T fms[kChannels];              ///< F_ms per channel
         T eRow[kAlbedoMu];             ///< E(mu) at mu = i / (kAlbedoMu - 1) for this alpha
     };
 
@@ -65,7 +65,7 @@ namespace rayt::kernel {
     template <class T> struct LayeredParams {
         T ior;
         T alpha;
-        T sigma[3];
+        T sigma[kChannels];
         uint32_t samples, maxDepth;
         uint32_t conductorBase;    ///< 0: a Lambertian base (KMaterial::albedo), 1: a rough conductor (KMaterial::conductor)
         uint32_t absorbing;        ///< 1 if a sigma is not 0 (a tinted coat)
@@ -91,7 +91,7 @@ namespace rayt::kernel {
      *        (NoiseDensity: fractal value noise mapped by a smooth step, optionally faded out toward a sphere).
      */
     template <class T> struct MediumParams {
-        T sigmaT[3], sigmaS[3];
+        T sigmaT[kChannels], sigmaS[kChannels];
         uint32_t constant;         ///< the same coefficients in every channel: no hero channel, no weights
         uint32_t phaseKind;        ///< kPhaseHG | kPhaseTable
         T g1, g2, w;               ///< p = w HG(g1) + (1 - w) HG(g2)
@@ -107,11 +107,21 @@ namespace rayt::kernel {
     };
     using KMedium = MediumParams<float>;
 
+    /// What a light or an emitting material emits (Color/EmissionSpectrum.hpp). The RGB build: `rgb` is the radiance (its scale
+    /// included). The spectral build: the light's spectrum is its table (`lut`: its index among KScene::specLuts) or, without one
+    /// (-1), its RGB as an illuminant (RgbColor::illuminant: a smooth spectrum times D65), times `scale`.
+    struct KEmission {
+        float rgb[3];
+        float scale;
+        int32_t lut;
+    };
+
     struct KMaterial {
         uint32_t type;             ///< kMatDiffuse | kMatEmission | kMatConductor | kMatDielectric | kMatLayered
         uint32_t twoSided;         ///< emission: emits from both faces
-        float albedo[3];           ///< diffuse, and the diffuse base of a layered material: reflectance (linear RGB)
-        float emission[3];         ///< emission: radiance (linear RGB)
+        float albedo[3];           ///< diffuse, and the diffuse base of a layered material: reflectance (linear RGB; the spectral build
+                                   ///  turns it into a spectrum at the path's wavelengths, RgbColor::reflectance)
+        KEmission emission;        ///< emission: radiance
         ConductorParams<float> conductor;   ///< conductor, and the conductor base of a layered material (in the coat's medium)
         DielectricParams<float> dielectric; ///< dielectric
         LayeredParams<float> layered;       ///< layered
@@ -135,7 +145,7 @@ namespace rayt::kernel {
         KFloat3 center;            ///< sphere
         float radius;              ///< sphere (as the engine's: a negative radius turns the normals inward)
         float area;
-        float radiance[3];
+        KEmission emission;        ///< the radiance (a point light's intensity)
         uint32_t twoSided;
     };
 
@@ -225,6 +235,13 @@ namespace rayt::kernel {
         const float* texelsF;
         const float* srgbLut;         ///< 256 entries: the linear value of an 8-bit sRGB code (Core/Texture.hpp's table)
         uint32_t numTextures, numTexels8, numTexelsF;
+        // The spectral build's tables (Kernel/Spectrum.hpp; null in the RGB build): the three basis curves that turn an RGB color into a
+        // spectrum, D65, the film's RGB response per wavelength, and the 1 nm tables of the lights that have a measured spectrum.
+        const float* specBasis;       ///< 3 x 81
+        const float* specD65;         ///< 81
+        const float* specSensor;      ///< 471 x 3
+        const float* specLuts;        ///< numSpecLuts x 531
+        uint32_t numSpecLuts;
         uint32_t mediaNee;            ///< --media-nee: lights are sampled at every scattering event in a medium, and an index-matched smooth
                                       ///  boundary (relative index 1) is crossed without counting as a bounce, by paths and by shadow rays
         uint32_t volumeCap;           ///< collisions in media per path (--volume-cap)

@@ -20,17 +20,15 @@ namespace rayt::kernel {
 
     /// The base under the coat: a Lambertian of reflectance `albedo`, or a rough conductor (`conductor` not null).
     template <class T> struct LayerBase {
-        Vec3<T> albedo;
+        Spec<T> albedo;
         const ConductorParams<T>* conductor;
     };
 
     namespace layered {
 
-        template <class T> RAYT_HD_INLINE T maxOf(const Vec3<T>& s) {
+        template <class T> RAYT_HD_INLINE T maxOf(const Spec<T>& s) {
             T m = T(0);
-            m = kmax(m, s.x);
-            m = kmax(m, s.y);
-            m = kmax(m, s.z);
+            for (int i = 0; i < kChannels; ++i) m = kmax(m, s[i]);
             return m;
         }
 
@@ -187,8 +185,8 @@ namespace rayt::kernel {
         };
 
         /// The base in the local frame (z > 0 faces the coat). The engine evaluates a material base with n = gn = +z.
-        template <class T> RAYT_HD Vec3<T> baseF(const LayerBase<T>& b, const Vec3<T>& wo, const Vec3<T>& wi) {
-            if (wo.z <= T(0) || wi.z <= T(0)) return Vec3<T>(0);
+        template <class T> RAYT_HD Spec<T> baseF(const LayerBase<T>& b, const Vec3<T>& wo, const Vec3<T>& wi) {
+            if (wo.z <= T(0) || wi.z <= T(0)) return Spec<T>(T(0));
             if (!b.conductor) return b.albedo * (T(1) / kPi<T>());
             const Vec3<T> z(0, 0, 1);
             return conductorEval(*b.conductor, wo, wi, z, z);
@@ -199,7 +197,7 @@ namespace rayt::kernel {
             const Vec3<T> z(0, 0, 1);
             return conductorPdf(*b.conductor, wo, wi, z, z);
         }
-        template <class T> RAYT_HD bool baseSample(const LayerBase<T>& b, const Vec3<T>& wo, const Vec2<T>& u, Vec3<T>& f, Vec3<T>& wi, T& pdf) {
+        template <class T> RAYT_HD bool baseSample(const LayerBase<T>& b, const Vec3<T>& wo, const Vec2<T>& u, Spec<T>& f, Vec3<T>& wi, T& pdf) {
             if (wo.z <= T(0)) return false;
             if (!b.conductor) {
                 const T r = ksqrt(u.x), phi = T(2) * kPi<T>() * u.y;
@@ -217,10 +215,12 @@ namespace rayt::kernel {
 
         /// Beer-Lambert across the coat in direction w (sigma: optical depth along the normal). A clear coat skips the exponentials
         /// (exp(-0) is 1, so the product is the same bits).
-        template <class T> RAYT_HD_INLINE Vec3<T> transmittance(const LayeredParams<T>& p, const Vec3<T>& w) {
-            if (!p.absorbing) return Vec3<T>(1);
+        template <class T> RAYT_HD_INLINE Spec<T> transmittance(const LayeredParams<T>& p, const Vec3<T>& w) {
+            if (!p.absorbing) return Spec<T>(T(1));
             const T inv = T(1) / kmax(kabs(w.z), T(1e-3));
-            return Vec3<T>(kexp(-p.sigma[0] * inv), kexp(-p.sigma[1] * inv), kexp(-p.sigma[2] * inv));
+            Spec<T> t(T(0));
+            for (int i = 0; i < kChannels; ++i) t[i] = kexp(-p.sigma[i] * inv);
+            return t;
         }
 
         /// The layers' frame: z along the shading normal (frame::Frame::buildFromW; the engine uses the surface tangent where there is
@@ -246,17 +246,17 @@ namespace rayt::kernel {
     }
 
     /// LayeredCoat::eval (radiance transport).
-    template <class T, class Rand> RAYT_HD Vec3<T> layeredEval(const LayeredParams<T>& p, const LayerBase<T>& base, const Vec3<T>& wo, const Vec3<T>& wi,
+    template <class T, class Rand> RAYT_HD Spec<T> layeredEval(const LayeredParams<T>& p, const LayerBase<T>& base, const Vec3<T>& wo, const Vec3<T>& wi,
         const Vec3<T>& ns, const Vec3<T>& ng, Rand& rnd) {
         using namespace layered;
-        if (kdot(ng, wo) <= T(0) || kdot(ng, wi) <= T(0)) return Vec3<T>(0);
+        if (kdot(ng, wo) <= T(0) || kdot(ng, wi) <= T(0)) return Spec<T>(T(0));
         const Frame3<T> fr = frame(ns);
         const Vec3<T> o = fr.toLocal(wo), i = fr.toLocal(wi);
-        if (o.z <= T(0) || i.z <= T(0)) return Vec3<T>(0);
+        if (o.z <= T(0) || i.z <= T(0)) return Spec<T>(T(0));
         const Top<T> top{ p.ior, Ggx<T>{ p.alpha } };
         const int N = kmax(int(p.samples), 1);
 
-        Vec3<T> f = Vec3<T>(top.f(o, i, true) * T(N));   // the coat's own reflection
+        Spec<T> f = Spec<T>(top.f(o, i, true) * T(N));   // the coat's own reflection
         for (int s = 0; s < N; ++s) {
             // In from outside along wo, and the "virtual light" that leaves along wi (reversed transport).
             const Vec2<T> uo = rnd.next2();
@@ -268,7 +268,7 @@ namespace rayt::kernel {
             TopSample<T> wis{};
             if (!top.sample(i, ci, ui, false, false, true, wis) || wis.f == T(0) || wis.pdf == T(0) || wis.wi.z == T(0)) continue;
 
-            Vec3<T> beta = Vec3<T>(wos.f * kabs(wos.wi.z) / wos.pdf);
+            Spec<T> beta = Spec<T>(wos.f * kabs(wos.wi.z) / wos.pdf);
             Vec3<T> w = wos.wi;   // travelling down
             for (int depth = 0; depth < int(p.maxDepth); ++depth) {
                 const T peak = maxOf(beta);
@@ -280,7 +280,7 @@ namespace rayt::kernel {
                 beta = beta * transmittance(p, w);   // down to the base
 
                 // next-event estimation: from the base straight out through the coat along the pre-sampled direction
-                const Vec3<T> fb = baseF(base, -w, -wis.wi);
+                const Spec<T> fb = baseF(base, -w, -wis.wi);
                 if (maxOf(fb) > T(0)) {
                     const T wt = powerHeuristic(wis.pdf, basePdf(base, -w, -wis.wi));
                     f = f + beta * fb * transmittance(p, wis.wi) * (kabs(wis.wi.z) * wt * wis.f / wis.pdf);
@@ -288,7 +288,8 @@ namespace rayt::kernel {
 
                 // scatter at the base
                 const Vec2<T> ub = rnd.next2();
-                Vec3<T> bf, bwi;
+                Spec<T> bf;
+                Vec3<T> bwi;
                 T bpdf;
                 if (!baseSample(base, -w, ub, bf, bwi, bpdf) || maxOf(bf) <= T(0)) break;
                 beta = beta * bf * (kabs(bwi.z) / bpdf);
@@ -328,11 +329,11 @@ namespace rayt::kernel {
         const Top<T> top{ p.ior, Ggx<T>{ p.alpha } };
 
         Vec3<T> exitDir;
-        Vec3<T> beta;
+        Spec<T> beta;
         const T c0 = rnd.next();
         TopSample<T> first{};
         if (!top.sample(o, c0, u, true, true, true, first) || first.f == T(0) || first.pdf == T(0)) return false;
-        beta = Vec3<T>(first.f * kabs(first.wi.z) / first.pdf);
+        beta = Spec<T>(first.f * kabs(first.wi.z) / first.pdf);
         if (first.reflection) exitDir = first.wi;   // reflected by the coat itself
         else {
             Vec3<T> w = first.wi;   // travelling down
@@ -347,7 +348,8 @@ namespace rayt::kernel {
                 if (w.z == T(0)) return false;
                 beta = beta * transmittance(p, w);   // down to the base
                 const Vec2<T> ub = rnd.next2();
-                Vec3<T> bf, bwi;
+                Spec<T> bf;
+                Vec3<T> bwi;
                 T bpdf;
                 if (!baseSample(base, -w, ub, bf, bwi, bpdf) || maxOf(bf) <= T(0)) return false;
                 beta = beta * bf * (kabs(bwi.z) / bpdf);
@@ -367,7 +369,7 @@ namespace rayt::kernel {
         out.wi = fr.toWorld(exitDir);
         if (kdot(ng, out.wi) <= T(0)) return false;
         out.pdf = layeredPdf(p, base, wo, out.wi, ns, ng);
-        if (out.pdf <= T(1e-8) || !kisFinite(beta.x) || !kisFinite(beta.y) || !kisFinite(beta.z)) return false;
+        if (out.pdf <= T(1e-8) || !kisFiniteSpec(beta)) return false;
         out.f = beta * (out.pdf / exitDir.z);   // f cos / pdf = beta: the exact weight of the walk
         return true;
     }

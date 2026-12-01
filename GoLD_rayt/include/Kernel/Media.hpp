@@ -150,27 +150,24 @@ namespace rayt::kernel {
 
     /// mediumTransmittance (Render/Transmittance.hpp): Beer-Lambert along a straight segment, per channel; exact for a homogeneous medium,
     /// ratio tracking with the largest extinction as the majorant for a density field (it draws from rng).
-    RAYT_HD_INLINE Vec3<float> mediumTransmittance(const KMedium& m, const Vec3<float>& o, const Vec3<float>& d, float dist, Pcg32& rng) {
-        Vec3<float> T(1.0f);
+    RAYT_HD_INLINE Spec<float> mediumTransmittance(const KMedium& m, const Vec3<float>& o, const Vec3<float>& d, float dist, Pcg32& rng) {
+        Spec<float> T(1.0f);
         if (!m.noise) {
-            T.x = kexp(-m.sigmaT[0] * dist);
-            T.y = kexp(-m.sigmaT[1] * dist);
-            T.z = kexp(-m.sigmaT[2] * dist);
+            for (int i = 0; i < kChannels; ++i) T[i] = kexp(-m.sigmaT[i] * dist);
             return T;
         }
-        const float majorant = kmax(kmax(kmax(0.0f, m.sigmaT[0]), m.sigmaT[1]), m.sigmaT[2]);
+        float majorant = 0.0f;
+        for (int i = 0; i < kChannels; ++i) majorant = kmax(majorant, m.sigmaT[i]);
         if (majorant <= 0.0f) return T;
         float t = 0.0f;
         for (int guard = 0; guard < 100000; ++guard) {
             t -= klog(1.0f - rng.nextFloat()) / majorant;
             if (t >= dist) break;
             const float q = mediumDensity(m, o + d * t);
-            T.x *= kmax(0.0f, 1.0f - q * m.sigmaT[0] / majorant);
-            T.y *= kmax(0.0f, 1.0f - q * m.sigmaT[1] / majorant);
-            T.z *= kmax(0.0f, 1.0f - q * m.sigmaT[2] / majorant);
+            for (int i = 0; i < kChannels; ++i) T[i] *= kmax(0.0f, 1.0f - q * m.sigmaT[i] / majorant);
             // Below 1e-20 the light that is left does not count (the sun's radiance times it is 1e-15): stopping there keeps the result
             // and the random numbers drawn independent of how a device treats subnormal floats.
-            if (!(kmaxComponent(T) > 1e-20f)) return Vec3<float>(0.0f);
+            if (!(kmaxComponent(T) > 1e-20f)) return Spec<float>(0.0f);
         }
         return T;
     }

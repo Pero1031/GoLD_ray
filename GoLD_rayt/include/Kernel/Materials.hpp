@@ -40,15 +40,15 @@ namespace rayt::kernel {
     /// BSDFSample of a specular lobe; pdf is the probability of the choice).
     template <class T> struct BsdfSample {
         Vec3<T> wi;
-        Vec3<T> f;
+        Spec<T> f;
         T pdf;
         bool delta;
     };
 
     // ---------------------------------------------------------------- diffuse (Lambertian)
 
-    template <class T> RAYT_HD_INLINE Vec3<T> diffuseEval(const Vec3<T>& albedo, const Vec3<T>& wi, const Vec3<T>& ng) {
-        if (kdot(ng, wi) <= T(0)) return Vec3<T>(0);
+    template <class T> RAYT_HD_INLINE Spec<T> diffuseEval(const Spec<T>& albedo, const Vec3<T>& wi, const Vec3<T>& ng) {
+        if (kdot(ng, wi) <= T(0)) return Spec<T>(T(0));
         return albedo * (T(1) / kPi<T>());
     }
 
@@ -59,7 +59,7 @@ namespace rayt::kernel {
         return c * (T(1) / kPi<T>());
     }
 
-    template <class T> RAYT_HD_INLINE bool diffuseSample(const Vec3<T>& albedo, const Vec3<T>& ns, const Vec3<T>& ng, T u1, T u2, BsdfSample<T>& out) {
+    template <class T> RAYT_HD_INLINE bool diffuseSample(const Spec<T>& albedo, const Vec3<T>& ns, const Vec3<T>& ng, T u1, T u2, BsdfSample<T>& out) {
         const Frame3<T> fr = Frame3<T>::fromNormal(ns);
         const Vec3<T> local = sampleCosineHemisphere(u1, u2);
         out.wi = fr.toWorld(local);
@@ -80,27 +80,28 @@ namespace rayt::kernel {
         return c.eRow[i] * (T(1) - f) + c.eRow[i + 1] * f;
     }
 
-    template <class T> RAYT_HD Vec3<T> conductorEval(const ConductorParams<T>& c, const Vec3<T>& wo, const Vec3<T>& wi, const Vec3<T>& ns, const Vec3<T>& ng) {
-        if (kdot(ng, wo) <= T(0) || kdot(ng, wi) <= T(0)) return Vec3<T>(0);
+    template <class T> RAYT_HD Spec<T> conductorEval(const ConductorParams<T>& c, const Vec3<T>& wo, const Vec3<T>& wi, const Vec3<T>& ns, const Vec3<T>& ng) {
+        if (kdot(ng, wo) <= T(0) || kdot(ng, wi) <= T(0)) return Spec<T>(T(0));
         const T cosO = kmax(T(0), kdot(ns, wo));
         const T cosI = kmax(T(0), kdot(ns, wi));
-        if (cosI <= T(0) || cosO <= T(0)) return Vec3<T>(0);
+        if (cosI <= T(0) || cosO <= T(0)) return Spec<T>(T(0));
         Vec3<T> wh = wi + wo;
         const T whLen2 = kdot(wh, wh);
-        if (whLen2 <= T(0)) return Vec3<T>(0);
+        if (whLen2 <= T(0)) return Spec<T>(T(0));
         wh *= ksafeRecip(ksafeSqrt(whLen2));
         const Frame3<T> fr = Frame3<T>::fromNormal(ns);
         const Vec3<T> woL = fr.toLocal(wo), wiL = fr.toLocal(wi), whL = fr.toLocal(wh);
         const T D = ggxD(whL, c.alpha, c.alpha);
         const T G = ggxG(woL, wiL, c.alpha, c.alpha);
         const T cosD = kabs(kdot(wi, wh));
-        const Vec3<T> F(fresnelConductor(cosD, c.eta[0], c.k[0]), fresnelConductor(cosD, c.eta[1], c.k[1]), fresnelConductor(cosD, c.eta[2], c.k[2]));
+        Spec<T> F(T(0));
+        for (int i = 0; i < kChannels; ++i) F[i] = fresnelConductor(cosD, c.eta[i], c.k[i]);
         const T den = T(4) * cosI * cosO;
-        if (den < T(1e-6)) return Vec3<T>(0);
-        Vec3<T> f = (D * G * F) / den;
+        if (den < T(1e-6)) return Spec<T>(T(0));
+        Spec<T> f = (D * G * F) / den;
         if (c.multipleScattering) {
             const T scale = (T(1) - conductorE(c, cosO)) * (T(1) - conductorE(c, cosI)) / (kPi<T>() * (T(1) - c.eAvg));
-            f += Vec3<T>(c.fms[0], c.fms[1], c.fms[2]) * scale;
+            f += kspec(c.fms) * scale;
         }
         return f;
     }
@@ -149,7 +150,7 @@ namespace rayt::kernel {
         if (woL.z == T(0) || wiL.z == T(0)) return false;
         out.pdf = conductorPdf(c, wo, out.wi, ns, ng);
         out.f = conductorEval(c, wo, out.wi, ns, ng);
-        if (out.pdf <= T(1e-6) || !kisFinite(out.f.x) || !kisFinite(out.f.y) || !kisFinite(out.f.z)) return false;
+        if (out.pdf <= T(1e-6) || !kisFiniteSpec(out.f)) return false;
         return true;
     }
 
@@ -170,22 +171,22 @@ namespace rayt::kernel {
         return front ? fresnelDielectric(cosAbs, T(1), ior) : fresnelDielectric(cosAbs, ior, T(1));
     }
 
-    template <class T> RAYT_HD Vec3<T> dielectricEval(const DielectricParams<T>& c, bool front, const Vec3<T>& wo, const Vec3<T>& wi, const Vec3<T>& ns,
+    template <class T> RAYT_HD Spec<T> dielectricEval(const DielectricParams<T>& c, bool front, const Vec3<T>& wo, const Vec3<T>& wi, const Vec3<T>& ns,
         const Vec3<T>& ng) {
-        if (c.smooth) return Vec3<T>(0);
+        if (c.smooth) return Spec<T>(T(0));
         const T ior = c.ior;
         const T cosO = kdot(ns, wo), cosI = kdot(ns, wi);
         const bool reflection = cosO * cosI > T(0);
         if (reflection) {
-            if (kdot(ng, wo) <= T(0) || kdot(ng, wi) <= T(0)) return Vec3<T>(0);
+            if (kdot(ng, wo) <= T(0) || kdot(ng, wi) <= T(0)) return Spec<T>(T(0));
         }
-        else if (kdot(ng, wo) * kdot(ng, wi) > T(0)) return Vec3<T>(0);
+        else if (kdot(ng, wo) * kdot(ng, wi) > T(0)) return Spec<T>(T(0));
         const T etap = front ? ior : (T(1) / ior);
         Vec3<T> wh = reflection ? wo + wi : wo + wi * etap;
-        if (kdot(wh, wh) == T(0)) return Vec3<T>(0);
+        if (kdot(wh, wh) == T(0)) return Spec<T>(T(0));
         wh = knormalizeGlm(wh);
         if (kdot(wh, ns) < T(0)) wh = -wh;
-        if (kdot(wh, wi) * cosI <= T(0) || kdot(wh, wo) * cosO <= T(0)) return Vec3<T>(0);
+        if (kdot(wh, wi) * cosI <= T(0) || kdot(wh, wo) * cosO <= T(0)) return Spec<T>(T(0));
         const Frame3<T> fr = Frame3<T>::fromNormal(ns);
         const Vec3<T> woL = fr.toLocal(wo), wiL = fr.toLocal(wi), whL = fr.toLocal(wh);
         const T D = ggxD(whL, c.alpha, c.alpha);
@@ -193,14 +194,14 @@ namespace rayt::kernel {
         const T F = dielectricFresnel(front, kabs(kdot(wo, wh)), ior);
         if (reflection) {
             const T den = kabs(T(4) * cosI * cosO);
-            if (den < T(1e-8)) return Vec3<T>(0);
-            return Vec3<T>(D * G * F / den);
+            if (den < T(1e-8)) return Spec<T>(T(0));
+            return Spec<T>(D * G * F / den);
         }
         const T dotWiWh = kdot(wi, wh), dotWoWh = kdot(wo, wh);
         const T sqrtDen = dotWiWh * etap + dotWoWh;
         const T den = ksqr(sqrtDen) * cosI * cosO;
-        if (kabs(den) < T(1e-8)) return Vec3<T>(0);
-        return Vec3<T>(D * G * (T(1) - F) * kabs(dotWiWh * dotWoWh / den));
+        if (kabs(den) < T(1e-8)) return Spec<T>(T(0));
+        return Spec<T>(D * G * (T(1) - F) * kabs(dotWiWh * dotWoWh / den));
     }
 
     template <class T> RAYT_HD T dielectricPdf(const DielectricParams<T>& c, bool front, const Vec3<T>& wo, const Vec3<T>& wi, const Vec3<T>& ns) {
@@ -244,12 +245,12 @@ namespace rayt::kernel {
                 const Vec3<T> v = -wo;
                 out.wi = v - T(2) * kdot(v, ns) * ns;   // math::reflectOutward
                 out.pdf = F;
-                out.f = Vec3<T>(1);
+                out.f = Spec<T>(T(1));
             }
             else {
                 if (!refractOutward(wo, ns, eta, out.wi)) return false;
                 out.pdf = T(1) - F;
-                out.f = Vec3<T>(1) / ksqr(etap);   // radiance is compressed into the smaller solid angle
+                out.f = Spec<T>(T(1)) / ksqr(etap);   // radiance is compressed into the smaller solid angle
             }
             return true;
         }
@@ -282,7 +283,7 @@ namespace rayt::kernel {
             const T pdfWh = ggxPdfVisibleNormal(woS, whL, c.alpha, c.alpha);
             out.pdf = pdfWh * dwhDwi * (T(1) - F);
         }
-        if (out.pdf < T(1e-8) || !kisFinite(out.f.x) || !kisFinite(out.f.y) || !kisFinite(out.f.z)) return false;
+        if (out.pdf < T(1e-8) || !kisFiniteSpec(out.f)) return false;
         return true;
     }
 

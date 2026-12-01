@@ -120,6 +120,30 @@ namespace {
         return index;
     }
 
+    /// What a light emits, for the kernel (KEmission): the RGB build's radiance spectrum.rgb() x scale; the spectral build's spectrum
+    /// (its 1 nm table if it has one, else its RGB) and the scale apart, as the engine multiplies them at each wavelength.
+    kernel::KEmission PackEmission(const EmissionSpectrum& spectrum, Real scale, KernelSceneHost& out) {
+        kernel::KEmission e{};
+        e.lut = -1;
+        e.scale = 1.0f;
+#if defined(RAYT_SPECTRAL_MODE)
+        for (int c = 0; c < 3; ++c) e.rgb[c] = float(spectrum.rgb()[c]);
+        e.scale = float(scale);
+        if (spectrum.lut().size() == size_t(kernel::kLutNodes)) {
+            e.lut = int32_t(out.specLuts.size() / size_t(kernel::kLutNodes));
+            for (Real v : spectrum.lut()) out.specLuts.push_back(float(v));
+        }
+#else
+        (void)out;
+        const Vector3 rgb = spectrum.rgb() * scale;
+        for (int c = 0; c < 3; ++c) e.rgb[c] = float(rgb[c]);
+#endif
+        return e;
+    }
+
+    /// The luminance of what a light emits (the lights are chosen by it).
+    float EmissionLuminance(const kernel::KEmission& e) { return (0.2126f * e.rgb[0] + 0.7152f * e.rgb[1] + 0.0722f * e.rgb[2]) * e.scale; }
+
     /// Reasons a diffuse material cannot be modeled (empty: it can).
     std::string DiffuseLimits(const MaterialSpec& m) {
         if (m.fadingDye || !m.fadingSeries.empty()) return "fading";
@@ -282,7 +306,9 @@ bool KernelRayAovs(const kernel::KScene& s, const std::vector<kernel::KRay>& ray
         const kernel::KHit h = tracer.closest(o, d, 0.0f, kernel::kFloatMax);
         if (h.prim != kernel::kNoHit) firstMaterial[i] = h.prim < s.numTriangles ? s.triMaterial[h.prim] : s.spheres[h.prim - s.numTriangles].material;
         kernel::Pcg32 rng = kernel::Pcg32::forSample(s.seed, uint32_t(i), 0);
-        kernel::traceRay(s, tracer, rng, o, d, &aovs[i]);
+        kernel::Wavelengths wl;
+        kernel::samplePathWavelengths(rng, wl);
+        kernel::traceRay(s, tracer, wl, rng, o, d, &aovs[i]);
     }
     return true;
 }
@@ -404,6 +430,11 @@ kernel::KScene KernelSceneHost::view() const {
     s.numTextures = uint32_t(textures.size());
     s.numTexels8 = uint32_t(texels8.size());
     s.numTexelsF = uint32_t(texelsF.size());
+    s.specBasis = specBasis.data();
+    s.specD65 = specD65.data();
+    s.specSensor = specSensor.data();
+    s.specLuts = specLuts.data();
+    s.numSpecLuts = uint32_t(specLuts.size() / size_t(kernel::kLutNodes));
     s.phaseF = phaseF.data();
     s.phaseCdf = phaseCdf.data();
     s.numMedia = uint32_t(media.size());
@@ -428,6 +459,18 @@ bool PackKernelScene(const SceneDescription& d, const std::map<std::string, cons
     std::vector<std::string> missing;
     out = KernelSceneHost{};
     out.srgbLut.assign(Texture2D::srgbToLinear().begin(), Texture2D::srgbToLinear().end());
+#if defined(RAYT_SPECTRAL_MODE)
+    // the engine's spectral tables, in float: the RGB basis, D65 and the film's response
+    {
+        const auto& basis = color::detail::rgbBasis();
+        for (int c = 0; c < 3; ++c)
+            for (int j = 0; j < kernel::kBasisNodes; ++j) out.specBasis.push_back(float(basis.P[size_t(c)][size_t(j)]));
+        for (Real v : color::kD65_SPD) out.specD65.push_back(float(v));
+        for (const Vector3& w : color::detail::sensorTable().weights)
+            for (int c = 0; c < 3; ++c) out.specSensor.push_back(float(w[c]));
+        if (color::cameraResponse().active) missing.push_back("--camera-response (the film's response is the CIE observer's)");
+    }
+#endif
 
     // ---- camera: a pinhole, a thin lens or a real lens, as the engine's Camera holds it ----
     {
@@ -478,15 +521,6 @@ bool PackKernelScene(const SceneDescription& d, const std::map<std::string, cons
             const auto it = engineMaterials.find(name);
             const Lambertian* lam = it == engineMaterials.end() ? nullptr : dynamic_cast<const Lambertian*>(it->second);
             if (!lam) { missing.push_back("material \"" + name + "\": the engine's diffuse material is not available"); continue; }
-#if defined(RAYT_SPECTRAL_MODE)
-            // the spectral build: a constant albedo only (the kernel renders in RGB; it has no spectra of textures or measured curves)
-            if (!m.texture.empty() || !m.reflectanceTexture.empty() || !m.reflectance.empty()) {
-                missing.push_back("material \"" + name + "\": a texture or a measured reflectance in the spectral build");
-                continue;
-            }
-            km.type = kernel::kMatDiffuse;
-            km.albedo[0] = float(m.albedo.x); km.albedo[1] = float(m.albedo.y); km.albedo[2] = float(m.albedo.z);
-#else
             Vector3 albedo(0.0);
             const Texture2D* tex = nullptr;
             const SpectralTexture* stex = nullptr;
@@ -495,15 +529,13 @@ bool PackKernelScene(const SceneDescription& d, const std::map<std::string, cons
             km.type = kernel::kMatDiffuse;
             km.albedo[0] = float(albedo.x); km.albedo[1] = float(albedo.y); km.albedo[2] = float(albedo.z);
             km.texture = AddTexture(tex, stex, out, textureIndex);
-#endif
         }
         else if (m.type == MaterialSpec::Type::Emission) {
             EmissionSpectrum spectrum;
             if (!MakeEmissionSpectrum(m.spectrum, spectrum)) { missing.push_back("material \"" + name + "\": its spectrum cannot be read"); continue; }
-            const Vector3 rgb = spectrum.rgb() * Real(m.radiance);   // what the RGB build's light emits
             km.type = kernel::kMatEmission;
             km.twoSided = m.twoSided ? 1u : 0u;
-            km.emission[0] = float(rgb.x); km.emission[1] = float(rgb.y); km.emission[2] = float(rgb.z);
+            km.emission = PackEmission(spectrum, Real(m.radiance), out);   // DiffuseLight: the spectrum times the radiance
         }
         else if (m.type == MaterialSpec::Type::Conductor) {
             // The engine derives the RGB index from the metal's table (and divides it by a surrounding medium's index): read it from there.
@@ -624,11 +656,11 @@ bool PackKernelScene(const SceneDescription& d, const std::map<std::string, cons
                 q.corner = F3(o.corner); q.edge1 = F3(o.edge1); q.edge2 = F3(o.edge2);
                 q.normal = F3(glm::normalize(glm::cross(o.edge1, o.edge2)));
                 q.area = float(glm::length(glm::cross(o.edge1, o.edge2)));
-                for (int c = 0; c < 3; ++c) q.radiance[c] = km.emission[c];
+                q.emission = km.emission;
                 q.twoSided = km.twoSided;
                 light = int32_t(out.lights.size());
                 out.lights.push_back(q);
-                power.push_back(q.area * (0.2126f * q.radiance[0] + 0.7152f * q.radiance[1] + 0.0722f * q.radiance[2]) * (q.twoSided ? 2.0f : 1.0f));
+                power.push_back(q.area * EmissionLuminance(q.emission) * (q.twoSided ? 2.0f : 1.0f));
             }
             AddQuad(o.corner, o.edge1, o.edge2, mat->second, light, out);
             break;
@@ -647,11 +679,11 @@ bool PackKernelScene(const SceneDescription& d, const std::map<std::string, cons
                 q.center = sp.center;
                 q.radius = sp.radius;
                 q.area = float(4.0 * constants::PI * double(o.radius) * double(o.radius));
-                for (int c = 0; c < 3; ++c) q.radiance[c] = km.emission[c];
+                q.emission = km.emission;
                 q.twoSided = km.twoSided;
                 sp.light = int32_t(out.lights.size());
                 out.lights.push_back(q);
-                power.push_back(q.area * (0.2126f * q.radiance[0] + 0.7152f * q.radiance[1] + 0.0722f * q.radiance[2]) * (q.twoSided ? 2.0f : 1.0f));
+                power.push_back(q.area * EmissionLuminance(q.emission) * (q.twoSided ? 2.0f : 1.0f));
             }
             out.spheres.push_back(sp);
             break;
@@ -685,10 +717,9 @@ bool PackKernelScene(const SceneDescription& d, const std::map<std::string, cons
         kernel::KLight q{};
         q.type = kernel::kLightPoint;
         q.center = F3(l.position);
-        const Vector3 I = EmissionSpectrum(RgbColor(l.color)).rgb() * Real(l.intensity);   // what the RGB build's PointLight::sampleLi scales
-        for (int c = 0; c < 3; ++c) q.radiance[c] = float(I[c]);
+        q.emission = PackEmission(EmissionSpectrum(RgbColor(l.color)), Real(l.intensity), out);   // PointLight::sampleLi: the spectrum times the intensity
         out.lights.push_back(q);
-        power.push_back(4.0f * (0.2126f * q.radiance[0] + 0.7152f * q.radiance[1] + 0.0722f * q.radiance[2]));   // times pi below: 4 pi I
+        power.push_back(4.0f * EmissionLuminance(q.emission));   // times pi below: 4 pi I
     }
 
     // ---- lights chosen by emitted power ----
@@ -790,10 +821,6 @@ bool PackSceneFile(const std::string& path, const CliOptions& base, int width, i
 int RenderOnKernel(const CliOptions& opt, const std::map<std::string, const Material*>& engineMaterials, const EnvLight* envLight, const Camera& camera,
     Film& film) {
     const char* tag = opt.device == "gpu" ? "[GPU]" : "[Kernel]";
-#if defined(RAYT_SPECTRAL_MODE)
-    std::cerr << tag << " --device " << opt.device << " renders in RGB: use the RGB build (out\\cli or out\\cli-dev)\n";
-    return 1;
-#endif
     if (!opt.sceneDescription) {
         std::cerr << tag << " --device " << opt.device << " renders scene files only (GoLD_rayt scene.json --device " << opt.device << ")\n";
         return 1;
@@ -829,11 +856,13 @@ int RenderOnKernel(const CliOptions& opt, const std::map<std::string, const Mate
 
     // Into the film: row 0 of the kernel is the bottom (t = 0), the film's is the top, as in PathIntegrator::render.
     size_t nonFinite = 0;
+    const color::WhiteBalance& wb = color::whiteBalance();
     for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x) {
             const float* p = &mean[(size_t(y) * size_t(width) + size_t(x)) * 3];
             Vector3 c(p[0], p[1], p[2]);
             if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z)) { c = Vector3(0.0); ++nonFinite; }
+            if (wb.active) c = wb.matrix * c;   // --wb (SpectrumToRGB applies it to every sample; it is linear, so the mean's is the same)
             film.setPixel(x, height - 1 - y, c);
             if (albedoOut) {
                 const size_t i = (size_t(y) * size_t(width) + size_t(x)) * 3;

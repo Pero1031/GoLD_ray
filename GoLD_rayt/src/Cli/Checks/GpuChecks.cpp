@@ -16,6 +16,7 @@
 #include "Kernel/Lights.hpp"
 #include "Kernel/PathTracer.hpp"
 #include "Kernel/SelfTest.hpp"
+#include "Kernel/Spectrum.hpp"
 #include "Kernel/Textures.hpp"
 #include "Lights/EnvLight.hpp"
 #include "Lights/PointLight.hpp"
@@ -159,6 +160,7 @@ namespace {
     /// coordinates in float (a tile whose coordinates reach 2 rounds them by 1.2e-7, 1e-5 of a texel of a 64 wide image).
     bool AovEngineCheck(const std::string& path, int w = 64, int h = 48) {
         const int maxDepth = 16;
+        const long long seed = 3;
         KernelSceneHost host;
         std::string why;
         std::vector<kernel::KRay> rays;
@@ -188,8 +190,16 @@ namespace {
                         float weight;
                         kernel::lensCameraRay(c, lensArrays, u, v, 0.5f, 0.5f, o, d, weight);
                     }
+                    // the wavelengths the kernel draws for this ray (KernelRayAovs; the spectral build: the environment's color goes
+                    // through the film's response at them)
+                    kernel::Pcg32 stream = kernel::Pcg32::forSample(uint64_t(seed), uint32_t(rays.size()), 0);
                     rays.push_back({ { o.x, o.y, o.z }, { d.x, d.y, d.z }, 0.0f, kernel::kFloatMax });
                     SampledWavelengths lambda;
+#if defined(RAYT_SPECTRAL_MODE)
+                    lambda = SampledWavelengths::sampleVisible(Real(stream.nextFloat()));
+#else
+                    (void)stream;
+#endif
                     PathAOV aov;
                     integrator.Li(Ray(Point3(o.x, o.y, o.z), glm::normalize(Vector3(d.x, d.y, d.z))), scene, lambda, &aov);
                     engine.push_back(aov);
@@ -198,7 +208,7 @@ namespace {
         CliOptions o;
         o.spp = 1;
         o.maxDepth = maxDepth;
-        o.seed = 3;
+        o.seed = seed;
         if (!PackSceneFile(path, o, w, h, {}, host, why, withEngine)) return Report("features " + path, false, why);
         std::vector<kernel::KAov> kernelAovs;
         std::vector<uint32_t> firstMaterial;
@@ -785,6 +795,65 @@ namespace {
     }
 #endif
 
+#if defined(RAYT_SPECTRAL_MODE)
+    /// The spectral build: the kernel's wavelengths and spectra in double against the engine's (SampledWavelengths::sampleVisible,
+    /// RgbColor::reflectance and ::illuminant, EmissionSpectrum, SpectrumToRGB), on wavelengths drawn as a path draws them and on a
+    /// grid from 300 to 900 nm (outside the tables too).
+    bool SpectrumEngineCheck() {
+        // the kernel's tables in double: the engine's own numbers
+        std::vector<double> basis, d65(color::kD65_SPD.begin(), color::kD65_SPD.end()), sensor;
+        const auto& b = color::detail::rgbBasis();
+        for (int c = 0; c < 3; ++c)
+            for (int j = 0; j < kernel::kBasisNodes; ++j) basis.push_back(b.P[size_t(c)][size_t(j)]);
+        for (const Vector3& w : color::detail::sensorTable().weights)
+            for (int c = 0; c < 3; ++c) sensor.push_back(w[c]);
+        const EmissionSpectrum lights[] = { EmissionSpectrum::IlluminantA(Real(3)), EmissionSpectrum::Blackbody(Real(6500), Real(0.7)) };
+        std::vector<double> luts;
+        for (const EmissionSpectrum& e : lights) luts.insert(luts.end(), e.lut().begin(), e.lut().end());
+        if (luts.size() != 2 * size_t(kernel::kLutNodes)) return Report("kernel spectra = engine", false, "a light's table has not " + std::to_string(kernel::kLutNodes) + " nodes");
+        const kernel::SpectralTables<double> t{ basis.data(), d65.data(), sensor.data(), luts.data() };
+
+        kernel::Pcg32 rng;
+        rng.seed(1931, 4);
+        double worst = 0;
+        size_t identical = 0, values = 0;
+        const auto compare = [&](double e, double k) { worst = std::max(worst, RelDiff(e, k)); identical += e == k; ++values; };
+        const int n = 4096;
+        for (int i = 0; i < n; ++i) {
+            // a path's wavelengths, or (a quarter of the cases) four wavelengths from 300 to 900 nm with the density of the visible range
+            const Real u = rng.nextDouble();
+            SampledWavelengths lambda = SampledWavelengths::sampleVisible(u);
+            kernel::WavelengthsT<double> wl{};
+            kernel::sampleVisibleWavelengths<double>(u, wl);
+            for (int c = 0; c < kSpectralSamples; ++c) { compare(lambda.lambda[c], wl.lambda[c]); compare(lambda.pdf[c], wl.pdf[c]); }
+            if (i % 4 == 0)
+                for (int c = 0; c < kSpectralSamples; ++c) {
+                    lambda.lambda[c] = wl.lambda[c] = i % 8 == 0 ? Real(300) + Real(5) * Real(int(rng.nextDouble() * 121)) : Real(300) + Real(600) * rng.nextDouble();
+                    compare(visibleWavelengthPdf(lambda.lambda[c]), kernel::visibleWavelengthPdf<double>(wl.lambda[c]));
+                }
+            const Vector3 rgb(Real(1.2) * rng.nextDouble() - Real(0.1), Real(1.2) * rng.nextDouble() - Real(0.1), Real(1.2) * rng.nextDouble() - Real(0.1));
+            const Spectrum re = RgbColor(rgb).reflectance(lambda), ie = RgbColor(rgb).illuminant(lambda);
+            const kernel::Spec<double> rk = kernel::rgbReflectanceSpec(t, rgb, wl), ik = kernel::rgbIlluminantSpec(t, rgb, wl);
+            const int which = i % 2;
+            const Real scale = Real(0.1) + Real(20) * rng.nextDouble();
+            const Spectrum ee = lights[which](lambda) * scale, ge = EmissionSpectrum(RgbColor(rgb))(lambda) * scale;
+            const kernel::Spec<double> ek = kernel::emissionSpectrum(t, rgb, which, scale, wl), gk = kernel::emissionSpectrum(t, rgb, -1, scale, wl);
+            for (int c = 0; c < kSpectralSamples; ++c) { compare(re[c], rk[c]); compare(ie[c], ik[c]); compare(ee[c], ek[c]); compare(ge[c], gk[c]); }
+            // the film: a radiance per wavelength, with the path's densities
+            Spectrum L;
+            kernel::Spec<double> Lk(0.0);
+            for (int c = 0; c < kSpectralSamples; ++c) L[c] = Lk[c] = Real(50) * rng.nextDouble();
+            if (i % 4 == 0) for (int c = 0; c < kSpectralSamples; ++c) lambda.pdf[c] = wl.pdf[c] = c == 0 ? Real(0.001) : Real(0);   // secondary wavelengths dropped
+            const Vector3 fe = SpectrumToRGB(L, lambda);
+            const kernel::Vec3<double> fk = kernel::spectrumToRgb(t, Lk, wl);
+            for (int c = 0; c < 3; ++c) compare(fe[c], fk[c]);
+        }
+        return Report("kernel wavelengths and spectra (double) = engine: sampleVisible, RgbColor reflectance / illuminant, EmissionSpectrum, SpectrumToRGB",
+            identical == values, std::to_string(n) + " paths' wavelengths (a quarter from 300 to 900 nm): " + Fmt(100.0 * double(identical) / double(values), 5) +
+            " % of " + std::to_string(values) + " values bit-identical, largest relative difference " + Fmt(worst));
+    }
+#endif
+
     /// A material's eval, pdf and sample in float on the CPU and on the GPU, on the same directions.
     bool MaterialGpuCheck(const gpu::Module& mod, bool fastMath, const std::string& label, const kernel::KMaterial& m) {
         const std::vector<DirCase> dirs = MakeDirCases(4096, 91);
@@ -924,6 +993,11 @@ int RunGpuTests(const CliOptions& /*opt*/) {
     }
 #endif
     ok &= SphereLightEngineCheck();
+#if defined(RAYT_SPECTRAL_MODE)
+    // 3s. The spectral build: wavelengths, spectra and the film's RGB, kernel in double = engine; then the features on the engine's rays.
+    ok &= SpectrumEngineCheck();
+    for (const char* path : { "scenes/gpu_box.json", "scenes/gpu_spectral.json" }) ok &= AovEngineCheck(path);
+#endif
 #if !defined(RAYT_SPECTRAL_MODE)
     // 3a. The camera (the kernel renders in RGB, where the glass of a real lens is not dispersive): a thin lens (polygonal and round) and
     //     real lenses (the double Gauss with blades, a singlet, a fisheye), kernel in double = engine.
@@ -1013,7 +1087,8 @@ int RunGpuTests(const CliOptions& /*opt*/) {
         const Group groups[] = { { "cosine hemisphere", kernel::kHemiX, kernel::kHemiZ }, { "uniform sphere", kernel::kSphereX, kernel::kSphereZ },
             { "orthonormal basis", kernel::kBasisSX, kernel::kBasisTZ }, { "dielectric Fresnel", kernel::kFresnel, kernel::kFresnel },
             { "atan2, acos, exp and log", kernel::kAtan2, kernel::kLog }, { "the noise density of a medium", kernel::kNoise, kernel::kNoise },
-            { "a product that is a subnormal float", kernel::kSubnormal, kernel::kSubnormal } };
+            { "a product that is a subnormal float", kernel::kSubnormal, kernel::kSubnormal },
+            { "exp of a positive number, a path's wavelength and its density (atanh, cosh)", kernel::kExpPositive, kernel::kWavePdf } };
         for (const Group& g : groups) {
             double errCpu = 0, errGpu = 0, maxDiff = 0;
             size_t identical = 0, values = 0, nans = 0, worst = 0;
@@ -1045,6 +1120,9 @@ int RunGpuTests(const CliOptions& /*opt*/) {
     //    the two pictures must be the same bits (fast math: the same mean within the noise).
     ok &= FurnaceCheck(true);
     ok &= PairedCheck("scenes/gpu_box.json", info.fastMath != 0);
+#if defined(RAYT_SPECTRAL_MODE)
+    ok &= PairedCheck("scenes/gpu_spectral.json", info.fastMath != 0);
+#endif
 #if !defined(RAYT_SPECTRAL_MODE)
     ok &= PairedCheck("scenes/gpu_metals.json", info.fastMath != 0);
     ok &= PairedCheck("scenes/gpu_glass.json", info.fastMath != 0);
@@ -1061,6 +1139,9 @@ int RunGpuTests(const CliOptions& /*opt*/) {
     // 8. The tracers on the rays the CPU's paths cast: the only place left where the two devices' paths could part (coincident surfaces,
     //    hits exactly on an edge).
     ok &= TracerCheck(*mod, "scenes/gpu_box.json");
+#if defined(RAYT_SPECTRAL_MODE)
+    ok &= TracerCheck(*mod, "scenes/gpu_spectral.json");
+#endif
 #if !defined(RAYT_SPECTRAL_MODE)
     ok &= TracerCheck(*mod, "scenes/gpu_metals.json");
     ok &= TracerCheck(*mod, "scenes/gpu_glass.json");

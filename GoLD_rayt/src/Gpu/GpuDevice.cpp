@@ -56,7 +56,8 @@ namespace rayt::gpu {
             const int v = module.apiVersion();
             if (v != RAYT_GPU_API_VERSION) {
                 failure = file.string() + " has interface version " + std::to_string(v) + ", the program expects " +
-                    std::to_string(RAYT_GPU_API_VERSION) + " (rebuild it with tools\\build_gpu.ps1)";
+                    std::to_string(RAYT_GPU_API_VERSION) + " (1000 and above: the spectral build's; rebuild it with tools\\build_gpu.ps1" +
+                    (RAYT_GPU_API_VERSION >= 1000 ? " -Spectral -OutDir <this program's folder>)" : ")");
                 return;
             }
             loaded = true;

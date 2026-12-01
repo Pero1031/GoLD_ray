@@ -103,6 +103,9 @@ namespace rayt {
         /// Linear sRGB color of this light as recorded by the film sensor.
         const Vector3& rgb() const { return m_rgb; }
 
+        /// The 1 nm table from 300 to 830 nm of a measured spectrum (empty: the light is its RGB times D65); the kernel renderer copies it.
+        const std::vector<Real>& lut() const { return m_lut; }
+
         /// The emission at one wavelength (an RGB light: its RGB x D65, as the spectral build renders it).
         Real at(Real lambda_nm) const {
             return m_lut.empty() ? color::rgbToReflectance(m_rgb, lambda_nm) * color::evaluateD65(lambda_nm) : lutAt(lambda_nm);

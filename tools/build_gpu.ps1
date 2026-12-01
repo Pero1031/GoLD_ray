@@ -22,7 +22,7 @@
   Needs the CUDA toolkit (CUDA_PATH, else v12.9 in the default folder), the OptiX SDK headers (OPTIX_ROOT, else OptiX SDK 8.1.0
   in the default folder; only the headers are used, OptiX itself comes with the driver) and Visual Studio 2022's C++ compiler.
 #>
-param([string]$OutDir = "out\cli-dev", [int[]]$Arch = @(52), [switch]$FastMath)
+param([string]$OutDir = "out\cli-dev", [int[]]$Arch = @(52), [switch]$FastMath, [switch]$Spectral)
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 
@@ -51,6 +51,9 @@ foreach ($a in $archs) { $gencode += "-gencode=arch=compute_$a,code=sm_$a" }
 $gencode += "-gencode=arch=compute_$($archs[0]),code=compute_$($archs[0])"
 
 $math = if ($FastMath) { @("--use_fast_math", "-DRAYT_GPU_FAST_MATH") } else { @("--fmad=false", "--prec-div=true", "--prec-sqrt=true", "--ftz=false") }
+# The spectral build's module (paths carry four wavelengths, Core/RenderMode.hpp): -Spectral, or an output folder of the spectral CLI.
+if ($OutDir -match "spectral") { $Spectral = $true }
+if ($Spectral) { $math += "-DRAYT_SPECTRAL_MODE"; Write-Host "Spectral build (RAYT_SPECTRAL_MODE)" }
 Write-Host "nvcc: $nvcc"
 Write-Host "OptiX headers: $optixInclude"
 

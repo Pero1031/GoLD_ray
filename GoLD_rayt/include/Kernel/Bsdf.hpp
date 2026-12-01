@@ -26,16 +26,17 @@ namespace rayt::kernel {
 
     RAYT_HD_INLINE Vec3<float> materialAlbedo(const KMaterial& m) { return Vec3<float>(m.albedo[0], m.albedo[1], m.albedo[2]); }
 
-    /// The base of a layered material.
-    RAYT_HD_INLINE LayerBase<float> layerBase(const KMaterial& m) {
-        return LayerBase<float>{ materialAlbedo(m), m.layered.conductorBase ? &m.conductor : nullptr };
+    /// The base of a layered material (albedo: its diffuse base's reflectance in the path's channels).
+    RAYT_HD_INLINE LayerBase<float> layerBase(const KMaterial& m, const Spec<float>& albedo) {
+        return LayerBase<float>{ albedo, m.layered.conductorBase ? &m.conductor : nullptr };
     }
 
     /// The material scatters only in delta lobes (no light sampling at it, no density to weigh against).
     RAYT_HD_INLINE bool bsdfIsDelta(const KMaterial& m) { return m.type == kMatDielectric && m.dielectric.smooth; }
 
-    /// albedo: a diffuse material's reflectance at the hit (its albedo times its texture there, if it has one).
-    RAYT_HD_INLINE Vec3<float> bsdfEval(const KMaterial& m, const Vec3<float>& albedo, bool front, const Vec3<float>& wo, const Vec3<float>& wi, const Vec3<float>& ns,
+    /// albedo: a diffuse material's (or a layered material's diffuse base's) reflectance at the hit, in the path's channels (its albedo
+    /// times its texture there, if it has one).
+    RAYT_HD_INLINE Spec<float> bsdfEval(const KMaterial& m, const Spec<float>& albedo, bool front, const Vec3<float>& wo, const Vec3<float>& wi, const Vec3<float>& ns,
         const Vec3<float>& ng, Pcg32& rng) {
         switch (m.type) {
         case kMatDiffuse: return diffuseEval(albedo, wi, ng);
@@ -43,24 +44,24 @@ namespace rayt::kernel {
         case kMatDielectric: return dielectricEval(m.dielectric, front, wo, wi, ns, ng);
         case kMatLayered: {
             PcgRand rnd{ rng };
-            return layeredEval(m.layered, layerBase(m), wo, wi, ns, ng, rnd);
+            return layeredEval(m.layered, layerBase(m, albedo), wo, wi, ns, ng, rnd);
         }
-        default: return Vec3<float>(0.0f);
+        default: return Spec<float>(0.0f);
         }
     }
 
-    RAYT_HD_INLINE float bsdfPdf(const KMaterial& m, bool front, const Vec3<float>& wo, const Vec3<float>& wi, const Vec3<float>& ns, const Vec3<float>& ng) {
+    RAYT_HD_INLINE float bsdfPdf(const KMaterial& m, const Spec<float>& albedo, bool front, const Vec3<float>& wo, const Vec3<float>& wi, const Vec3<float>& ns, const Vec3<float>& ng) {
         switch (m.type) {
         case kMatDiffuse: return diffusePdf(wi, ns, ng);
         case kMatConductor: return conductorPdf(m.conductor, wo, wi, ns, ng);
         case kMatDielectric: return dielectricPdf(m.dielectric, front, wo, wi, ns);
-        case kMatLayered: return layeredPdf(m.layered, layerBase(m), wo, wi, ns, ng);
+        case kMatLayered: return layeredPdf(m.layered, layerBase(m, albedo), wo, wi, ns, ng);
         default: return 0.0f;
         }
     }
 
     /// u1, u2 (and u3 for a rough dielectric's choice) are the sample's numbers; a layered material draws the rest of its walk from rng.
-    RAYT_HD_INLINE bool bsdfSample(const KMaterial& m, const Vec3<float>& albedo, bool front, const Vec3<float>& wo, const Vec3<float>& ns, const Vec3<float>& ng,
+    RAYT_HD_INLINE bool bsdfSample(const KMaterial& m, const Spec<float>& albedo, bool front, const Vec3<float>& wo, const Vec3<float>& ns, const Vec3<float>& ng,
         float u1, float u2, float u3, Pcg32& rng, BsdfSample<float>& out) {
         out.delta = false;
         switch (m.type) {
@@ -69,7 +70,7 @@ namespace rayt::kernel {
         case kMatDielectric: return dielectricSample(m.dielectric, front, wo, ns, ng, u1, u2, u3, out);
         case kMatLayered: {
             PcgRand rnd{ rng };
-            return layeredSample(m.layered, layerBase(m), wo, ns, ng, Vec2<float>(u1, u2), rnd, out);
+            return layeredSample(m.layered, layerBase(m, albedo), wo, ns, ng, Vec2<float>(u1, u2), rnd, out);
         }
         default: return false;
         }

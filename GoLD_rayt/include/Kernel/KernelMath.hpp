@@ -17,12 +17,23 @@
 #include <string.h>
 #include <glm/glm.hpp>
 
+#include "Core/RenderMode.hpp"
 #include "Kernel/HostDevice.hpp"
 
 namespace rayt::kernel {
 
     template <class T> using Vec2 = glm::vec<2, T, glm::defaultp>;
     template <class T> using Vec3 = glm::vec<3, T, glm::defaultp>;
+
+    /// What a path carries: R, G, B in the RGB build, the radiance at its four wavelengths in the spectral build (Core/RenderMode.hpp;
+    /// the engine's Spectrum). Spec<T> is a path's light, throughput or a material's value in those channels; Vec3 stays for geometry
+    /// and for colors that are RGB in both builds (texels, the film).
+#if defined(RAYT_SPECTRAL_MODE)
+    constexpr int kChannels = 4;
+#else
+    constexpr int kChannels = 3;
+#endif
+    template <class T> using Spec = glm::vec<kChannels, T, glm::defaultp>;
 
     template <class T> RAYT_HD_INLINE constexpr T kPi() { return T(3.14159265358979323846); }
     template <class T> RAYT_HD_INLINE constexpr T kTwoPi() { return T(2) * kPi<T>(); }
@@ -192,6 +203,10 @@ namespace rayt::kernel {
         return kfma(e, 0.693359375f, r);
     }
 
+    /// cosh and atanh in float from kexp and klog (the spectral build's wavelength sampling), the same bits on every device.
+    RAYT_HD_INLINE float kcosh(float x) { return 0.5f * (kexp(x) + kexp(-x)); }
+    RAYT_HD_INLINE float katanh(float x) { return 0.5f * klog((1.0f + x) / (1.0f - x)); }
+
 #if !defined(RAYT_GPU_CODE)
     // CPU only: device code that calls one of these does not compile.
     inline double ksqrt(double x) { return sqrt(x); }
@@ -206,6 +221,8 @@ namespace rayt::kernel {
     inline double kexp(double x) { return exp(x); }
     inline double klog(double x) { return log(x); }
     inline double khypot(double x, double y) { return hypot(x, y); }
+    inline double kcosh(double x) { return cosh(x); }
+    inline double katanh(double x) { return atanh(x); }
 #else
     // Device code: a double argument picks these deleted overloads (instead of converting to float) and fails to compile.
     RAYT_HD double ksqrt(double) = delete;
@@ -220,6 +237,8 @@ namespace rayt::kernel {
     RAYT_HD double kexp(double) = delete;
     RAYT_HD double klog(double) = delete;
     RAYT_HD double khypot(double, double) = delete;
+    RAYT_HD double kcosh(double) = delete;
+    RAYT_HD double katanh(double) = delete;
 #endif
 
     /// std::max(a, b): b if a < b, else a.
@@ -257,5 +276,18 @@ namespace rayt::kernel {
     /// glm::normalize: a times 1 / |a| (one rounding more than knormalize; kernel code that mirrors engine code uses this one).
     template <class T> RAYT_HD_INLINE Vec3<T> knormalizeGlm(const Vec3<T>& a) { return a * (T(1) / ksqrt(kdot(a, a))); }
     template <class T> RAYT_HD_INLINE T kmaxComponent(const Vec3<T>& a) { return kmax(a.x, kmax(a.y, a.z)); }
+    template <class T> RAYT_HD_INLINE T kmaxComponent(const glm::vec<4, T, glm::defaultp>& a) { return kmax(kmax(a.x, a.y), kmax(a.z, a.w)); }
+
+    /// The channels of an array of kChannels values.
+    template <class T> RAYT_HD_INLINE Spec<T> kspec(const T* a) {
+        Spec<T> s(T(0));
+        for (int i = 0; i < kChannels; ++i) s[i] = a[i];
+        return s;
+    }
+    /// Every channel is finite.
+    template <class T> RAYT_HD_INLINE bool kisFiniteSpec(const Spec<T>& a) {
+        for (int i = 0; i < kChannels; ++i) if (!kisFinite(a[i])) return false;
+        return true;
+    }
 
 } // namespace rayt::kernel

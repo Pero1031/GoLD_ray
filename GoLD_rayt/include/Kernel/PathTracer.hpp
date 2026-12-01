@@ -30,11 +30,13 @@
 #include "Kernel/Media.hpp"
 #include "Kernel/Rng.hpp"
 #include "Kernel/Sampling.hpp"
+#include "Kernel/Spectrum.hpp"
 #include "Kernel/Textures.hpp"
 
 namespace rayt::kernel {
 
     using V3 = Vec3<float>;
+    using Col = Spec<float>;   ///< a path's light or throughput in its channels (R, G, B, or its wavelengths)
 
     constexpr float kFloatMax = 3.402823466e38f;
     constexpr float kInvPi = 0.318309886183790671538f;
@@ -165,7 +167,7 @@ namespace rayt::kernel {
         return h.prim < s.numTriangles ? kdot(sp.p - o, d) : h.t;
     }
 
-    /// A diffuse material's reflectance at the surface point: its albedo, times its texture at the point's uv if it has one (Lambertian::albedoAt;
+    /// A diffuse material's RGB reflectance at the surface point: its albedo, times its texture at the point's uv if it has one (Lambertian::albedoAt;
     /// a triangle's uv interpolates its vertices' as TriangleMesh::uvAt, a sphere has none: (0, 0)).
     RAYT_HD_INLINE V3 surfaceAlbedo(const KScene& s, const KMaterial& m, const SurfacePoint& sp) {
         const V3 albedo = materialAlbedo(m);
@@ -187,13 +189,14 @@ namespace rayt::kernel {
     /// One light sample from a point p, as the path tracer chooses it (the environment with probability envSelect, else a light by power):
     /// direction wi, radiance le (times `scale`, the environment's), its density pdf (0: none), and for a light the point on it.
     struct LightChoice {
-        V3 wi, le, p;
+        V3 wi, p;
+        Col le;
         float pdf, scale;
         bool area;    ///< a light at a point (a shadow ray stops short of it), not the environment
         bool delta;   ///< a point light: no other strategy can find it, its MIS weight is 1
     };
 
-    RAYT_HD_INLINE void chooseLight(const KScene& s, Pcg32& rng, const V3& p, LightChoice& c) {
+    RAYT_HD_INLINE void chooseLight(const KScene& s, const Wavelengths& wl, Pcg32& rng, const V3& p, LightChoice& c) {
         const float uSel = rng.nextFloat();
         const float a = rng.nextFloat(), b = rng.nextFloat();
         c.pdf = 0.0f;
@@ -202,7 +205,9 @@ namespace rayt::kernel {
         c.delta = false;
         if (uSel < s.envSelect) {
             float pdfW;
-            envSample(s, a, b, c.wi, c.le, pdfW);
+            V3 rgb;
+            envSample(s, a, b, c.wi, rgb, pdfW);
+            c.le = illuminantSpec(s, rgb, wl);   // EnvLight::sampleLi: RgbToIlluminantSpectrum
             if (pdfW > 0.0f) {
                 c.pdf = s.envSelect * pdfW;
                 c.scale = s.envScale;
@@ -214,7 +219,7 @@ namespace rayt::kernel {
             LightSample<float> ls;
             if (sampleLight(q, p, a, b, ls) && ls.emits && ls.pdf > 0.0f) {
                 c.wi = ls.wi;
-                c.le = V3(q.radiance[0], q.radiance[1], q.radiance[2]);
+                c.le = emissionSpec(s, q.emission, wl);
                 if (q.type == kLightPoint) {   // PointLight::sampleLi: the intensity over the squared distance
                     c.le = c.le * ls.invDist2;
                     c.delta = true;
@@ -232,8 +237,8 @@ namespace rayt::kernel {
      *        media; any other surface blocks it.
      */
     template <class Tracer>
-    RAYT_HD V3 shadowTransmittance(const KScene& s, const Tracer& tracer, Pcg32& rng, V3 org, const V3& dir, float tMax, int32_t medium) {
-        V3 T(1.0f);
+    RAYT_HD Col shadowTransmittance(const KScene& s, const Tracer& tracer, Pcg32& rng, V3 org, const V3& dir, float tMax, int32_t medium) {
+        Col T(1.0f);
         float remaining = tMax;
         for (int crossings = 0; crossings < 64; ++crossings) {
             const KHit h = tracer.closest(org, dir, 0.0f, remaining);
@@ -242,32 +247,32 @@ namespace rayt::kernel {
             if (hit) surfacePoint(s, h, org, dir, sp);
             const float dist = hit ? hitDistance(s, h, org, dir, sp) : remaining;
             if (medium >= 0) {
-                if (!hit && !(remaining < kFloatMax)) return V3(0.0f);   // a ray that never leaves the medium: a leaky boundary
+                if (!hit && !(remaining < kFloatMax)) return Col(0.0f);   // a ray that never leaves the medium: a leaky boundary
                 T *= mediumTransmittance(s.media[medium], org, dir, dist, rng);
             }
             if (!hit) return T;
             const KMaterial& m = s.materials[sp.material];
-            if (!isNullInterface(m)) return V3(0.0f);
+            if (!isNullInterface(m)) return Col(0.0f);
             if (!(kmaxComponent(T) > 0.0f)) return T;
             if (m.medium >= 0) medium = sp.front ? m.medium : -1;   // a front-face hit enters the surface
             org = leaveSurface(sp, sp.front ? -sp.faceN : sp.faceN);   // on, beyond the surface
             if (remaining < kFloatMax) remaining -= dist;
         }
-        return V3(0.0f);
+        return Col(0.0f);
     }
 
     /// The light that a scattering event at p in `medium` sends on along -dirIn, from one light sample (PathIntegrator::estimateDirectInMedium,
     /// --media-nee): the phase function instead of a BSDF, no cosine, the shadow ray through the medium and index-matched boundaries.
     template <class Tracer>
-    RAYT_HD V3 lightInMedium(const KScene& s, const Tracer& tracer, Pcg32& rng, const V3& p, const V3& dirIn, int32_t medium) {
-        if (!(s.numLights > 0 || hasEnvironment(s))) return V3(0.0f);
+    RAYT_HD Col lightInMedium(const KScene& s, const Tracer& tracer, const Wavelengths& wl, Pcg32& rng, const V3& p, const V3& dirIn, int32_t medium) {
+        if (!(s.numLights > 0 || hasEnvironment(s))) return Col(0.0f);
         LightChoice c;
-        chooseLight(s, rng, p, c);
-        if (!(c.pdf > 0.0f)) return V3(0.0f);
+        chooseLight(s, wl, rng, p, c);
+        if (!(c.pdf > 0.0f)) return Col(0.0f);
         const KMedium& med = s.media[medium];
         const PhaseTable<float> tab{ s.phaseF + med.tableOffset, s.phaseCdf + med.tableOffset };
         const float ph = phaseEval(med, tab, kdot(c.wi, dirIn));
-        if (!(ph > 0.0f)) return V3(0.0f);
+        if (!(ph > 0.0f)) return Col(0.0f);
         V3 dirS = c.wi;
         float tMaxS = kFloatMax;
         if (c.area) {
@@ -275,8 +280,8 @@ namespace rayt::kernel {
             const float dist = klength(toLight);
             if (dist > 0.0f) { dirS = toLight / dist; tMaxS = dist * 0.9999f; }
         }
-        const V3 T = shadowTransmittance(s, tracer, rng, p, dirS, tMaxS, medium);   // p lies inside the medium: no offset
-        if (!(kmaxComponent(T) > 0.0f)) return V3(0.0f);
+        const Col T = shadowTransmittance(s, tracer, rng, p, dirS, tMaxS, medium);   // p lies inside the medium: no offset
+        if (!(kmaxComponent(T) > 0.0f)) return Col(0.0f);
         const float w = c.delta ? 1.0f : c.pdf * c.pdf / (c.pdf * c.pdf + ph * ph);
         return c.le * c.scale * T * (ph * w / c.pdf);
     }
@@ -293,28 +298,28 @@ namespace rayt::kernel {
      * surface the ray hit is reached; beta weighted), kStepScattered (o, d are the new ray from the collision) or kStepEnded.
      */
     template <class Tracer>
-    RAYT_HD int mediumStep(const KScene& s, const Tracer& tracer, Pcg32& rng, int32_t medium, V3& o, V3& d, bool hit, float tSurface, V3& beta, V3& rho,
-        int& hero, uint32_t& volumeEvents, V3& L, float& lastPdf, bool& lastDelta) {
+    RAYT_HD int mediumStep(const KScene& s, const Tracer& tracer, const Wavelengths& wl, Pcg32& rng, int32_t medium, V3& o, V3& d, bool hit, float tSurface,
+        Col& beta, Col& rho, int& hero, uint32_t& volumeEvents, Col& L, float& lastPdf, bool& lastDelta) {
         const KMedium& med = s.media[medium];
         const bool constant = med.constant != 0;
-        if (!constant && hero < 0) hero = kmin(2, int(rng.nextFloat() * 3.0f));   // chosen once per path, at its first chromatic medium
+        if (!constant && hero < 0) hero = kmin(kChannels - 1, int(rng.nextFloat() * float(kChannels)));   // chosen once per path, at its first chromatic medium
         const int hh = constant ? 0 : hero;
-        const float sT[3] = { med.sigmaT[0], med.sigmaT[1], med.sigmaT[2] };
-        const float sS[3] = { med.sigmaS[0], med.sigmaS[1], med.sigmaS[2] };
+        const float* sT = med.sigmaT;
+        const float* sS = med.sigmaS;
         // multiplies beta and rho by the weight of one event (kind 0: surface, 1: null, 2: scatter); false if the path cannot go on
         const auto weigh = [&](float t, int kind) -> bool {
             if (constant) return true;
-            float e[3], eMax = -INFINITY;
-            for (int i = 0; i < 3; ++i) { e[i] = -(sT[i] - sT[hh]) * t; eMax = kmax(eMax, e[i]); }
-            float a[3], m = 0.0f;
-            for (int i = 0; i < 3; ++i) {
+            float e[kChannels], eMax = -INFINITY;
+            for (int i = 0; i < kChannels; ++i) { e[i] = -(sT[i] - sT[hh]) * t; eMax = kmax(eMax, e[i]); }
+            float a[kChannels], m = 0.0f;
+            for (int i = 0; i < kChannels; ++i) {
                 const float k = kind == 2 ? sS[i] / sS[hh] : kind == 1 ? sT[i] / sT[hh] : 1.0f;
                 a[i] = kexp(e[i] - eMax) * k;
                 m += rho[i] * a[i];
             }
-            m /= 3.0f;
+            m /= float(kChannels);
             if (!(m > 0.0f) || !kisFinite(m)) return false;
-            for (int i = 0; i < 3; ++i) { beta[i] *= a[i] / m; rho[i] *= a[i] / m; }
+            for (int i = 0; i < kChannels; ++i) { beta[i] *= a[i] / m; rho[i] *= a[i] / m; }
             return true;
         };
         float tCur = 0.0f;
@@ -336,7 +341,7 @@ namespace rayt::kernel {
             if (u * sT[hh] >= q * sS[hh]) return kStepEnded;   // absorbed (probability 1 - the hero's albedo)
             if (!weigh(tNext - tCur, 2)) return kStepEnded;
             // a real scattering collision
-            if (s.mediaNee) L += beta * lightInMedium(s, tracer, rng, x, d, medium);
+            if (s.mediaNee) L += beta * lightInMedium(s, tracer, wl, rng, x, d, medium);
             const PhaseTable<float> tab{ s.phaseF + med.tableOffset, s.phaseCdf + med.tableOffset };
             const float ua = rng.nextFloat(), ub = rng.nextFloat();
             const V3 dir = phaseSample(med, tab, d, ua, ub);
@@ -353,16 +358,17 @@ namespace rayt::kernel {
      *
      * aov (optional, its valid = 0 on entry): receives the denoiser's features of the path, as PathIntegrator::Li records them. Recording
      * them draws no random number, so the radiance is the same bits with or without. The ray starts in air; it travels in the medium of a
-     * dielectric (KMaterial::medium) once it crosses that dielectric inward, as PathIntegrator::nextRay decides.
+     * dielectric (KMaterial::medium) once it crosses that dielectric inward, as PathIntegrator::nextRay decides. wl: the path's
+     * wavelengths (the spectral build; the RGB build does not read them); the result is in the path's channels.
      */
     template <class Tracer>
-    RAYT_HD V3 traceRay(const KScene& s, const Tracer& tracer, Pcg32& rng, V3 o, V3 d, KAov* aov = nullptr) {
-        V3 L(0.0f), beta(1.0f);
+    RAYT_HD Col traceRay(const KScene& s, const Tracer& tracer, const Wavelengths& wl, Pcg32& rng, V3 o, V3 d, KAov* aov = nullptr) {
+        Col L(0.0f), beta(1.0f);
         float lastPdf = 0.0f;
         bool lastDelta = true;   // the camera ray: an emitter it finds counts fully
         int32_t medium = -1;     // the medium the ray travels in (-1: air)
         int hero = -1;           // a chromatic medium's hero channel, chosen when the path meets the first one
-        V3 rho(1.0f);
+        Col rho(1.0f);
         uint32_t volumeEvents = 0, passThrough = 0;
         for (uint32_t depth = 0; depth < s.maxDepth; ++depth) {
             const KHit h = tracer.closest(o, d, 0.0f, kFloatMax);
@@ -371,16 +377,17 @@ namespace rayt::kernel {
             if (hit) surfacePoint(s, h, o, d, sp);
             if (medium >= 0) {
                 const float tSurface = hit ? hitDistance(s, h, o, d, sp) : kFloatMax;
-                const int step = mediumStep(s, tracer, rng, medium, o, d, hit, tSurface, beta, rho, hero, volumeEvents, L, lastPdf, lastDelta);
+                const int step = mediumStep(s, tracer, wl, rng, medium, o, d, hit, tSurface, beta, rho, hero, volumeEvents, L, lastPdf, lastDelta);
                 if (step == kStepEnded) break;
                 if (step == kStepScattered) { --depth; continue; }   // a collision in a medium is not a surface bounce
             }
             if (!hit) {
                 // ---- the environment, weighted against the light sample of the previous vertex (PathIntegrator::addEscapedRadiance) ----
                 if (hasEnvironment(s)) {
-                    const V3 le = envEval(s, d);
+                    const V3 leRgb = envEval(s, d);
+                    const Col le = illuminantSpec(s, leRgb, wl);   // EnvLight::Le: RgbToIlluminantSpectrum
                     if (aov && !aov->valid) {   // seen directly or through smooth glass: the environment's color (PathIntegrator::addEscapedRadiance)
-                        const V3 c = le * s.envScale;
+                        const V3 c = spectrumToRgb(s, le * s.envScale, wl);   // through the film's response, as the engine's
                         setAov(aov, V3(kmin(kmax(c.x, 0.0f), 1.0f), kmin(kmax(c.y, 0.0f), 1.0f), kmin(kmax(c.z, 0.0f), 1.0f)), V3(0.0f));
                     }
                     float w = 1.0f;
@@ -406,10 +413,11 @@ namespace rayt::kernel {
             }
 
             // the denoiser's features: the first vertex that is not specular, emitters included (recorded before their light, as the engine does)
-            const V3 albedo = surfaceAlbedo(s, m, sp);
+            const V3 albedoRgb = surfaceAlbedo(s, m, sp);
+            const Col albedo = reflectanceSpec(s, albedoRgb, wl);   // RgbColor::reflectance
             if (aov && !aov->valid && !m.aovSpecular) {
                 if (m.texture >= 0)   // Lambertian::aovAlbedo: the textured albedo, clamped to [0, 1]
-                    setAov(aov, V3(kmin(kmax(albedo.x, 0.0f), 1.0f), kmin(kmax(albedo.y, 0.0f), 1.0f), kmin(kmax(albedo.z, 0.0f), 1.0f)), ns);
+                    setAov(aov, V3(kmin(kmax(albedoRgb.x, 0.0f), 1.0f), kmin(kmax(albedoRgb.y, 0.0f), 1.0f), kmin(kmax(albedoRgb.z, 0.0f), 1.0f)), ns);
                 else setAov(aov, V3(m.aovAlbedo[0], m.aovAlbedo[1], m.aovAlbedo[2]), ns);
             }
 
@@ -422,7 +430,7 @@ namespace rayt::kernel {
                         const float pdfL = (1.0f - s.envSelect) * (s.lightCdf[li + 1] - s.lightCdf[li]) * lightPdf(s.lights[li], o, d, p);
                         w = lastPdf * lastPdf / (lastPdf * lastPdf + pdfL * pdfL);
                     }
-                    L += beta * V3(m.emission[0], m.emission[1], m.emission[2]) * w;
+                    L += beta * emissionSpec(s, m.emission, wl) * w;
                 }
                 break;
             }
@@ -434,10 +442,10 @@ namespace rayt::kernel {
                 // The light is chosen first and the BSDF is evaluated in one place: a layered material's eval is a long random walk,
                 // and on the GPU every call site is a copy of it in the one program that runs a whole path.
                 LightChoice c;
-                chooseLight(s, rng, p, c);
+                chooseLight(s, wl, rng, p, c);
                 if (c.pdf > 0.0f) {
                     const V3 wi = c.wi;
-                    const V3 f = bsdfEval(m, albedo, front, wo, wi, ns, ng, rng);
+                    const Col f = bsdfEval(m, albedo, front, wo, wi, ns, ng, rng);
                     if (kmaxComponent(f) > 0.0f) {
                         const V3 org = leaveSurface(sp, kdot(wi, ng) > 0.0f ? ng : -ng);   // on the side the light is on (rough glass transmits)
                         V3 dirS = wi;
@@ -448,7 +456,7 @@ namespace rayt::kernel {
                             dirS = toL2 / distB;
                             tMaxS = distB * 0.9999f;
                         }
-                        V3 T(1.0f);
+                        Col T(1.0f);
                         bool blocked;
                         if (s.mediaNee) {
                             // index-matched boundaries are crossed and media attenuate; the shadow ray starts in the medium on the side it
@@ -461,7 +469,7 @@ namespace rayt::kernel {
                         else blocked = tracer.occluded(org, dirS, 0.0f, tMaxS);
                         if (!blocked) {
                             const float pdfL = c.pdf;
-                            const float pdfB = bsdfPdf(m, front, wo, wi, ns, ng);
+                            const float pdfB = bsdfPdf(m, albedo, front, wo, wi, ns, ng);
                             const float w = (pdfB > 0.0f && !c.delta) ? pdfL * pdfL / (pdfL * pdfL + pdfB * pdfB) : 1.0f;
                             const float cosT = kabs(kdot(ns, wi));
                             if (s.mediaNee) L += beta * f * c.le * c.scale * T * (cosT * w / pdfL);
@@ -519,8 +527,10 @@ namespace rayt::kernel {
         V3 o, d;
         float weight;
         cameraRay(s, rng, px, py, o, d, weight);
+        Wavelengths wl;
+        samplePathWavelengths(rng, wl);   // the spectral build: one number, after the camera's (the RGB build draws none)
         if (weight <= 0.0f && !aov) return V3(0.0f);   // nothing to trace: the sample adds no light (PathIntegrator::render)
-        return traceRay(s, tracer, rng, o, d, aov) * weight;
+        return spectrumToRgb(s, traceRay(s, tracer, wl, rng, o, d, aov), wl) * weight;
     }
 
 } // namespace rayt::kernel
